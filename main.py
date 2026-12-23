@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import csv
 import json
 import time
@@ -108,7 +109,8 @@ if not AERIS["username"] or not AERIS["password"]:
 COMPANY_QUERY = os.getenv("TELENOR_COMPANY_QUERY") or "01001566"
 
 PAGE_LIMIT = 10000  # Subscription Search API's documented max for `limit`
-USAGE_CONCURRENCY = 4  # concurrent day-fetches against the usage report API
+USAGE_CONCURRENCY = 2  # concurrent day-fetches against the usage report API (4 hit HTTP 429)
+USAGE_HTTP_RETRIES = 6  # per request, on 429 / 5xx / network errors
 
 # ==========================================================
 # ZOHO ANALYTICS CONFIG — same source as the 1NCE/FloLive scripts use for
@@ -175,6 +177,19 @@ def _report_zoho_credential_sources():
 # ==========================================================
 def _numeric_fillna(series, fill=0):
     return pd.to_numeric(series, errors="coerce").fillna(fill)
+
+
+def _iccid_key(value):
+    """Key used to match a carrier ICCID to the SIM stored in Zenduit Devices.
+    The same SIM is written two ways: 19 digits (as Monogoto and 1NCE report
+    it) or 20 digits with the check digit on the end (as it is often typed
+    into Zenduit), sometimes with a trailing 'F'. Comparing the first 19
+    digits matches both. Checked 23 Dec 2026: exact matching found a device
+    for only 150 of 1,104 Monogoto SIMs; this key finds 661."""
+    digits = re.sub(r"\D", "", "" if value is None else str(value))
+    if len(digits) >= 19:
+        return digits[:19]
+    return digits or None
 
 
 def _find_col(df, candidates):
@@ -383,6 +398,31 @@ def _usage_window_candidates(day):
     ]
 
 
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+async def _get_with_retry(session, url, headers, timeout_seconds, as_bytes=False):
+    """GET that waits and retries on rate limiting (429), server errors and
+    network errors. Returns (status, body). Seen live on 23 Dec 2026: the
+    usage API answers "429 API rate limit exceeded" during the 31-day loop,
+    which silently dropped 7 of 31 days before this retry existed."""
+    status, body = None, b"" if as_bytes else ""
+    for attempt in range(1, USAGE_HTTP_RETRIES + 1):
+        try:
+            async with session.get(url, headers=headers, timeout=ClientTimeout(total=timeout_seconds)) as r:
+                status = r.status
+                body = await r.read() if as_bytes else await r.text()
+                retry_after = r.headers.get("Retry-After")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            status, body, retry_after = "error", (b"" if as_bytes else str(e)), None
+        if status not in _RETRYABLE_STATUS and status != "error":
+            return status, body
+        if attempt < USAGE_HTTP_RETRIES:
+            wait = min(60, int(retry_after)) if retry_after and retry_after.isdigit() else min(60, 2 ** attempt)
+            await asyncio.sleep(wait)
+    return status, body
+
+
 async def _list_usage_files_for_day(session, headers, day, window_cache):
     """Tries the confirmed window format first once known; otherwise probes
     every candidate in order and remembers whichever one the API accepts,
@@ -395,15 +435,14 @@ async def _list_usage_files_for_day(session, headers, day, window_cache):
         qs = [f"fromDate={quote(f_val, safe='')}", f"toDate={quote(t_val, safe='')}"]
         probe_url = URL(f"{AERIS['analytics_base']}/usages?{'&'.join(qs)}", encoded=True)
 
-        async with session.get(probe_url, headers=headers, timeout=ClientTimeout(total=60)) as r:
-            body = await r.text()
-            if r.status != 200:
-                print(f"  usage window '{label}' rejected for {day} ({r.status}): {body[:160]}")
-                continue
-            try:
-                candidate = json.loads(body)
-            except json.JSONDecodeError:
-                continue
+        status, body = await _get_with_retry(session, probe_url, headers, 60)
+        if status != 200:
+            print(f"  usage window '{label}' rejected for {day} ({status}): {body[:160]}")
+            continue
+        try:
+            candidate = json.loads(body)
+        except json.JSONDecodeError:
+            continue
 
         window_cache["index"] = idx
         return candidate.get("usages") or []
@@ -416,15 +455,13 @@ async def _download_usage_file(session, token, file_id, accept_cache):
         ["*/*", "text/csv", "application/octet-stream", "application/gzip"]
     for accept in accepts:
         headers = {"Authorization": f"Bearer {token}", "Accept": accept}
-        async with session.get(
-            f"{AERIS['analytics_base']}/usages/{file_id}",
-            headers=headers,
-            timeout=ClientTimeout(total=180),
-        ) as fr:
-            if fr.status == 200:
-                raw = await fr.read()
-                accept_cache["accept"] = accept
-                return raw
+        status, raw = await _get_with_retry(
+            session, f"{AERIS['analytics_base']}/usages/{file_id}", headers, 180, as_bytes=True
+        )
+        if status == 200:
+            accept_cache["accept"] = accept
+            return raw
+        print(f"  download of usage file {file_id} failed ({status}) with Accept {accept!r}")
     return None
 
 
@@ -611,7 +648,7 @@ def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_
     return []
 
 
-_ZENDUIT_DEVICE_COLUMNS = ["ICCID", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
+_ZENDUIT_DEVICE_COLUMNS = ["ICCID_KEY", "Zenduit_SIM", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
                            "CompanyName", "Zenduit_Usage_MB", "Zenduit_BillingStatus"]
 
 
@@ -661,12 +698,19 @@ def fetch_zenduit_devices_analytics(token):
     )
     out["Zenduit_BillingStatus"] = df[col_map["Zenduit_BillingStatus"]] if col_map["Zenduit_BillingStatus"] else None
 
-    total_rows, unique_iccids = len(out), out["ICCID"].nunique()
-    if total_rows != unique_iccids:
-        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows for only {unique_iccids} unique "
-              f"ICCIDs — keeping the highest-Zenduit_Data_Plan row per ICCID.")
-    out = out.sort_values("Zenduit_Data_Plan", ascending=False).drop_duplicates(subset=["ICCID"], keep="first")
-    return out
+    # Match on the 19-digit key, and where one SIM sits on several device
+    # rows prefer an Active device, then the highest data plan.
+    out["ICCID_KEY"] = out["ICCID"].map(_iccid_key)
+    out = out[out["ICCID_KEY"].notna()].rename(columns={"ICCID": "Zenduit_SIM"})
+    total_rows, unique_sims = len(out), out["ICCID_KEY"].nunique()
+    if total_rows != unique_sims:
+        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows for only {unique_sims} unique "
+              f"SIMs — keeping an Active device first, then the highest Zenduit_Data_Plan.")
+    out["_active"] = out["Zenduit_BillingStatus"].astype(str).str.strip().str.lower().eq("active")
+    out = (out.sort_values(["_active", "Zenduit_Data_Plan"], ascending=False)
+              .drop_duplicates(subset=["ICCID_KEY"], keep="first")
+              .drop(columns=["_active"]))
+    return out[_ZENDUIT_DEVICE_COLUMNS]
 
 
 def fetch_account_name_lookup(token):
@@ -802,7 +846,10 @@ async def main():
         )
 
     # Step 1: Telenor (ICCID) <-> Zoho Analytics "Zenduit Devices" view.
-    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # Matched on the first 19 digits of the ICCID (see _iccid_key).
+    df_base["ICCID_KEY"] = df_base["ICCID"].map(_iccid_key)
+    df_base = df_base.merge(df_z_devices, on="ICCID_KEY", how="left")
+    print(f"✅ SIMs matched to a Zenduit device: {int(df_base['Zenduit_SIM'].notna().sum())} of {len(df_base)}")
     df_base["Zenduit_Usage_MB"] = _numeric_fillna(df_base["Zenduit_Usage_MB"])
 
     # Step 2: AccountId -> Account Name via the Zoho Analytics Accounts table.
@@ -819,11 +866,11 @@ async def main():
         "Consumption"
     ] = "Overconsumption"
 
-    device_iccids = set(df_z_devices["ICCID"].dropna().astype(str).str.strip())
+    device_keys = set(df_z_devices["ICCID_KEY"].dropna())
     df_no_customer_in_zenduone = df_base[
-        df_base["ICCID"].notna() &
-        ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
-    ]
+        df_base["ICCID"].notna() & ~df_base["ICCID_KEY"].isin(device_keys)
+    ].drop(columns=["ICCID_KEY"])
+    df_base = df_base.drop(columns=["ICCID_KEY"])
 
     df_account_summary = (
         df_base[df_base["AccountId"].notna()]
