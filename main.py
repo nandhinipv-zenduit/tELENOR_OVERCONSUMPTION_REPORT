@@ -39,13 +39,13 @@ from io import BytesIO
 #      Zenduit-side data, since Telenor devices aren't provisioned in the
 #      Zenduit admin API the 1NCE script talks to.
 #
-# ⚠️ STILL UNCONFIRMED (see comments at each site below):
-#   - The usage file's internal column names for ICCID/IMSI/volume are
-#     auto-detected from a candidate list rather than hard-coded, because
-#     the OpenAPI docs only document the *listing* endpoint's metadata.
+# CONFIRMED 23 Dec 2026 from a live usage file: it is ';'-separated with a
+# banner above the header, has IMSI (no ICCID) and UPLOADED_DATA(B) /
+# DOWNLOADED_DATA(B) in bytes. Usage is therefore joined to SIMs on IMSI.
+#
+# ⚠️ STILL UNCONFIRMED:
 #   - Which of the two candidate company query values
 #     (TELENOR_COMPANY_QUERY) is correct for this account.
-#   - Whether the usage-file byte volume is bytes (assumed) or already KB/MB.
 # ==========================================================
 
 # ==========================================================
@@ -289,66 +289,79 @@ async def fetch_all_subscribers(token):
 # the same 31-day trailing window (T31 -> T1) the 1NCE script uses so the
 # comparison against Zenduit_Data_Plan is apples-to-apples.
 # ==========================================================
-_USAGE_ICCID_CANDIDATES = ["iccid", "ICCID", "Iccid", "SIM", "simId"]
-_USAGE_IMSI_CANDIDATES = ["imsi", "IMSI"]
-_USAGE_QUANTITY_CANDIDATES = [
-    "volume", "usage", "dataUsage", "data_usage", "quantity", "bytes", "totalBytes",
-    "dataVolume", "value", "totalVolume", "kb", "KB", "mb", "MB",
-]
+# Confirmed 23 Dec 2026 from a live file. Each usage "file" is a ZIP holding
+# three CSVs: <customer>GPRS<yyyymmdd>.csv, ...SMS..., ...TAP.... Only the GPRS
+# one is data usage. It starts with a banner, then a ';'-separated header:
+#   REC_OPEN_TS ; CHG_ID ; REC_SEQ_NUM ; IMSI ; MSISDN ; ... ;
+#   UPLOADED_DATA(B) ; DOWNLOADED_DATA(B)
+# There is no ICCID column, so usage is keyed on IMSI, and the volume is
+# upload + download in bytes.
+# The file dated D holds the traffic for RUN_DATE D-1, so usage for day X is
+# read from the file dated X+1.
+_USAGE_UNIT_BYTES = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}
 
 
-def _rows_from_csv_text(text):
-    sample = text[:8192]
-    delimiter = ","
-    try:
-        delimiter = csv.Sniffer().sniff(sample, delimiters=",;|\t").delimiter
-    except Exception:
-        pass
-    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter, restkey="_extra_values")
-    return [row for row in reader]
+def _gprs_text_to_usage(text, source):
+    """Parse one GPRS traffic CSV into a DataFrame [IMSI, Bytes] (one row per
+    IMSI). Raises if the layout is not the one described above, so a format
+    change stops the run instead of silently reporting 0 MB."""
+    head = text[:20000].splitlines()[:60]
+    header_idx = next(
+        (i for i, line in enumerate(head) if ";" in line and "IMSI" in line.upper()), None
+    )
+    if header_idx is None:
+        raise RuntimeError(
+            f"Telenor usage file {source}: no ';'-separated header row containing IMSI "
+            f"in the first lines. First lines seen: {head[:6]}"
+        )
+
+    df = pd.read_csv(
+        io.StringIO(text), sep=";", skiprows=header_idx, dtype=str,
+        keep_default_na=False, skipinitialspace=True, on_bad_lines="warn",
+    )
+    df.columns = [str(c).strip() for c in df.columns]
+
+    def _col(prefix):
+        return next((c for c in df.columns if c.upper().startswith(prefix)), None)
+
+    imsi_col, up_col, down_col = _col("IMSI"), _col("UPLOADED_DATA"), _col("DOWNLOADED_DATA")
+    if not (imsi_col and up_col and down_col):
+        raise RuntimeError(
+            f"Telenor usage file {source}: expected IMSI / UPLOADED_DATA / DOWNLOADED_DATA "
+            f"columns, found {list(df.columns)}"
+        )
+
+    total_bytes = 0
+    for col in (up_col, down_col):
+        unit = col[col.find("(") + 1:col.find(")")].strip().upper() if "(" in col else "B"
+        if unit not in _USAGE_UNIT_BYTES:
+            raise RuntimeError(f"Telenor usage file {source}: unknown unit in column {col!r}")
+        total_bytes = total_bytes + pd.to_numeric(df[col], errors="coerce").fillna(0) * _USAGE_UNIT_BYTES[unit]
+
+    out = pd.DataFrame({"IMSI": df[imsi_col].astype(str).str.strip(), "Bytes": total_bytes})
+    out = out[out["IMSI"].str.fullmatch(r"\d+")]
+    return out.groupby("IMSI", as_index=False)["Bytes"].sum()
 
 
-def _parse_usage_payload(raw, file_id):
-    """Confirmed live: despite an octet-stream Content-Type, these files are
-    ZIP archives containing a CSV named like '1001566GPRS20260804.csv'."""
-    if not raw:
-        return []
-
-    if raw[:4] == b"PK\x03\x04":
-        rows = []
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                for name in [n for n in zf.namelist() if not n.endswith("/")]:
-                    data = zf.read(name)
-                    if data[:2] == b"\x1f\x8b":
-                        data = gzip.decompress(data)
-                    text = data.decode("utf-8-sig", errors="replace")
-                    rows.extend(_rows_from_csv_text(text))
-        except zipfile.BadZipFile as e:
-            print(f"⚠️ usage file {file_id} looked like a ZIP but couldn't be opened: {e}")
-        return rows
-
-    if raw[:2] == b"\x1f\x8b":
-        try:
+def _usage_from_file(raw, file_id):
+    """ZIP -> the GPRS CSV(s) inside -> DataFrame [IMSI, Bytes]."""
+    if raw[:4] != b"PK\x03\x04":
+        if raw[:2] == b"\x1f\x8b":
             raw = gzip.decompress(raw)
-        except OSError as e:
-            print(f"⚠️ usage file {file_id} looked gzipped but wouldn't decompress: {e}")
-            return []
+        return _gprs_text_to_usage(raw.decode("utf-8-sig", errors="replace"), file_id)
 
-    text = raw.decode("utf-8-sig", errors="replace")
-    stripped = text.lstrip()
-    if stripped[:1] in ("{", "["):
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as e:
-            print(f"⚠️ usage file {file_id} looked like JSON but wouldn't parse: {e}")
-            return []
-        recs = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
-        if isinstance(recs, dict):
-            recs = [recs]
-        return recs or []
-
-    return _rows_from_csv_text(text)
+    parts = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        names = [n for n in zf.namelist() if not n.endswith("/")]
+        gprs_names = [n for n in names if "GPRS" in n.upper()]
+        if not gprs_names:
+            raise RuntimeError(f"Telenor usage file {file_id}: no GPRS CSV in the ZIP, found {names}")
+        for name in gprs_names:
+            data = zf.read(name)
+            if data[:2] == b"\x1f\x8b":
+                data = gzip.decompress(data)
+            parts.append(_gprs_text_to_usage(data.decode("utf-8-sig", errors="replace"), name))
+    return pd.concat(parts, ignore_index=True)
 
 
 def _usage_window_candidates(day):
@@ -367,7 +380,6 @@ def _usage_window_candidates(day):
          day.strftime("%Y-%m-%d"), day.strftime("%Y-%m-%d")),
         ("midnight -> end of day (no ms)",
          day.strftime("%Y-%m-%dT00:00:00Z"), day.strftime("%Y-%m-%dT23:59:59Z")),
-        ("no date filter at all", None, None),
     ]
 
 
@@ -380,17 +392,13 @@ async def _list_usage_files_for_day(session, headers, day, window_cache):
 
     for idx in indices:
         label, f_val, t_val = candidates[idx]
-        qs = []
-        if f_val and t_val:
-            qs = [f"fromDate={quote(f_val, safe='')}", f"toDate={quote(t_val, safe='')}"]
-        list_url = f"{AERIS['analytics_base']}/usages"
-        probe_url = URL(list_url + (f"?{'&'.join(qs)}" if qs else ""), encoded=True)
+        qs = [f"fromDate={quote(f_val, safe='')}", f"toDate={quote(t_val, safe='')}"]
+        probe_url = URL(f"{AERIS['analytics_base']}/usages?{'&'.join(qs)}", encoded=True)
 
         async with session.get(probe_url, headers=headers, timeout=ClientTimeout(total=60)) as r:
             body = await r.text()
             if r.status != 200:
-                if window_cache["index"] is None:
-                    print(f"  usage window '{label}' rejected for {day} ({r.status}): {body[:160]}")
+                print(f"  usage window '{label}' rejected for {day} ({r.status}): {body[:160]}")
                 continue
             try:
                 candidate = json.loads(body)
@@ -411,7 +419,7 @@ async def _download_usage_file(session, token, file_id, accept_cache):
         async with session.get(
             f"{AERIS['analytics_base']}/usages/{file_id}",
             headers=headers,
-            timeout=ClientTimeout(total=120),
+            timeout=ClientTimeout(total=180),
         ) as fr:
             if fr.status == 200:
                 raw = await fr.read()
@@ -420,87 +428,69 @@ async def _download_usage_file(session, token, file_id, accept_cache):
     return None
 
 
-async def _fetch_day_records(session, headers, token, day, window_cache, accept_cache):
-    files = await _list_usage_files_for_day(session, headers, day, window_cache)
-    if not files:
-        return []
+async def _fetch_day_usage(session, headers, token, usage_day, window_cache, accept_cache):
+    """Usage for one day as DataFrame [IMSI, Bytes], or None if that day's
+    file is not available. Traffic for usage_day is in the file dated the
+    next day; a one-day listing can also return the neighbouring file, so
+    only the file stamped with the wanted date is used (no double counting)."""
+    file_day = usage_day + timedelta(days=1)
+    files = await _list_usage_files_for_day(session, headers, file_day, window_cache)
+    wanted = file_day.strftime("%Y-%m-%d")
+    on_target = [f for f in files if str(f.get("date", "")).startswith(wanted) and f.get("id")]
+    if not on_target:
+        return None
 
-    # A one-day window can return files stamped both <day> and <day+1>;
-    # keep only file(s) whose listed date covers the target day so a
-    # 31-day sum doesn't double count or pick up partial neighboring days.
-    target_day = day.strftime("%Y-%m-%d")
-    on_target = [f for f in files if str(f.get("date", "")).startswith(target_day)]
-    files_to_dl = on_target or files
-
-    records = []
-    for f in files_to_dl:
-        file_id = f.get("id")
-        if not file_id:
-            continue
-        raw = await _download_usage_file(session, token, file_id, accept_cache)
+    parts = []
+    for f in on_target:
+        raw = await _download_usage_file(session, token, f["id"], accept_cache)
         if raw is None:
-            continue
-        records.extend(_parse_usage_payload(raw, file_id))
-    return records
+            print(f"⚠️ usage file {f['id']} for {usage_day} could not be downloaded.")
+            return None
+        # Parsing ~130k lines is CPU work; keep the event loop free.
+        parts.append(await asyncio.to_thread(_usage_from_file, raw, f["id"]))
+    return pd.concat(parts, ignore_index=True)
 
 
 async def fetch_usage_range(token, start_date, end_date, concurrency=USAGE_CONCURRENCY):
+    """Returns (DataFrame [IMSI, ICCID, Telenor_MB_Usage], days_loaded, days_total).
+    Raises if no usage could be read at all — the report must not go out
+    showing 0 MB for every SIM."""
     days = [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]
-    if not days:
-        return pd.DataFrame(columns=["ICCID", "IMSI", "Telenor_MB_Usage"])
-
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     window_cache = {"index": None}
     accept_cache = {"accept": None}
-    all_records = []
+    results = {}
 
     async with aiohttp.ClientSession() as session:
         # Prime the window/accept-header caches sequentially on day one so
         # the concurrent batch below doesn't race on discovering them.
-        all_records.extend(await _fetch_day_records(session, headers, token, days[0], window_cache, accept_cache))
+        results[days[0]] = await _fetch_day_usage(session, headers, token, days[0], window_cache, accept_cache)
 
-        remaining = days[1:]
-        if remaining:
-            sem = asyncio.Semaphore(concurrency)
+        sem = asyncio.Semaphore(concurrency)
 
-            async def _bounded(day):
-                async with sem:
-                    return await _fetch_day_records(session, headers, token, day, window_cache, accept_cache)
+        async def _bounded(day):
+            async with sem:
+                return day, await _fetch_day_usage(session, headers, token, day, window_cache, accept_cache)
 
-            tasks = [_bounded(d) for d in remaining]
-            for coro in tqdm_asyncio.as_completed(tasks, total=len(tasks), desc="Fetching Telenor usage files"):
-                all_records.extend(await coro)
+        tasks = [_bounded(d) for d in days[1:]]
+        for coro in tqdm_asyncio.as_completed(tasks, total=len(tasks), desc="Fetching Telenor usage files"):
+            day, part = await coro
+            results[day] = part
 
-    if not all_records:
-        print("⚠️ No Telenor usage records were returned for the window — usage will be 0 for every SIM.")
-        return pd.DataFrame(columns=["ICCID", "IMSI", "Telenor_MB_Usage"])
+    missing = sorted(d for d, part in results.items() if part is None)
+    loaded = [part for part in results.values() if part is not None]
+    if missing:
+        print(f"⚠️ No Telenor usage file for {len(missing)} of {len(days)} days: "
+              f"{[d.isoformat() for d in missing]} — usage for those days is not in the totals.")
+    if not loaded:
+        raise RuntimeError("No Telenor usage could be read for any day in the window — report not sent")
 
-    print(f"--- Sample usage record (1 of {len(all_records)}) ---")
-    print(all_records[0])
-
-    df = pd.DataFrame(all_records)
-    iccid_col = _find_col(df, _USAGE_ICCID_CANDIDATES)
-    imsi_col = _find_col(df, _USAGE_IMSI_CANDIDATES)
-    qty_col = _find_col(df, _USAGE_QUANTITY_CANDIDATES)
-
-    if not qty_col or not (iccid_col or imsi_col):
-        print(f"⚠️ Couldn't confidently identify ICCID/IMSI + usage-volume columns "
-              f"(iccid_col={iccid_col!r}, imsi_col={imsi_col!r}, qty_col={qty_col!r}) — "
-              f"columns seen: {list(df.columns)}. Usage will be empty this run.")
-        return pd.DataFrame(columns=["ICCID", "IMSI", "Telenor_MB_Usage"])
-
-    out = pd.DataFrame()
-    out["ICCID"] = df[iccid_col].astype(str).str.strip() if iccid_col else None
-    out["IMSI"] = df[imsi_col].astype(str).str.strip() if imsi_col else None
-    # UNCONFIRMED units — assuming bytes, converting to MB. If a sample
-    # record shows the value is already KB or MB, change the divisor.
-    out["Telenor_MB_Usage"] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0) / (1024 * 1024)
-
-    group_key = "ICCID" if iccid_col else "IMSI"
-    result = out.groupby(group_key, as_index=False)["Telenor_MB_Usage"].sum()
-    other_key = "IMSI" if group_key == "ICCID" else "ICCID"
-    result[other_key] = None
-    return result
+    usage = pd.concat(loaded, ignore_index=True).groupby("IMSI", as_index=False)["Bytes"].sum()
+    usage["Telenor_MB_Usage"] = (usage["Bytes"] / (1024 * 1024)).round(2)
+    usage["ICCID"] = None
+    print(f"✅ Telenor usage read for {len(days) - len(missing)} of {len(days)} days | "
+          f"{len(usage)} IMSIs with records | total {usage['Telenor_MB_Usage'].sum():,.0f} MB")
+    return usage[["IMSI", "ICCID", "Telenor_MB_Usage"]], len(days) - len(missing), len(days)
 
 
 # ==========================================================
@@ -730,7 +720,7 @@ def get_gmail_access_token():
 # EMAIL — same shape as the 1NCE/FloLive/Monogoto scripts' send_email():
 # build the MIME message, then POST it to the Gmail API.
 # ==========================================================
-def send_email(overconsumption_count, unmapped_count, excel_buffer):
+def send_email(overconsumption_count, unmapped_count, excel_buffer, usage_days_loaded=None, usage_days_total=None):
     msg = EmailMessage()
     msg["Subject"] = "Monthly Telenor SIM Usage Audit – Overconsumption Report"
     msg["From"] = EMAIL_SENDER
@@ -743,6 +733,7 @@ Please find the monthly Telenor SIM usage audit report attached.
 Summary:
 - Overconsumption SIMs: {overconsumption_count}
 - ICCIDs without active customer in Zenduit Devices (analytics): {unmapped_count}
+- Days of Telenor usage included: {usage_days_loaded} of {usage_days_total}
 
 Regards,
 Nandhiv
@@ -793,20 +784,21 @@ async def main():
         return d_devices, d_account_name_lookup
 
     print(f"🔹 Fetching Telenor usage ({start_dt} to {end_dt}) and Zoho Analytics data concurrently...")
-    df_usage, (df_z_devices, df_account_name_lookup) = await asyncio.gather(
+    (df_usage, usage_days_loaded, usage_days_total), (df_z_devices, df_account_name_lookup) = await asyncio.gather(
         fetch_usage_range(token, start_dt, end_dt),
         asyncio.to_thread(zoho_analytics_chain),
     )
     print(f"✅ Zenduit devices (analytics) fetched: {len(df_z_devices)}")
 
-    # Join usage on ICCID where present, else fall back to IMSI.
-    if df_usage["ICCID"].notna().any():
-        df_base = df_base.merge(
-            df_usage[["ICCID", "Telenor_MB_Usage"]].dropna(subset=["ICCID"]), on="ICCID", how="left"
-        )
-    else:
-        df_base = df_base.merge(
-            df_usage[["IMSI", "Telenor_MB_Usage"]].dropna(subset=["IMSI"]), on="IMSI", how="left"
+    # The usage file has IMSI only, so usage joins to the SIM list on IMSI.
+    df_base = df_base.merge(df_usage[["IMSI", "Telenor_MB_Usage"]], on="IMSI", how="left")
+    sims_with_usage = int(df_base["Telenor_MB_Usage"].notna().sum())
+    print(f"✅ Usage matched to {sims_with_usage} of {len(df_base)} SIMs by IMSI")
+    if sims_with_usage == 0:
+        raise RuntimeError(
+            "Telenor usage was read but matched no SIM by IMSI — report not sent. "
+            f"Sample SIM IMSIs: {df_base['IMSI'].head(3).tolist()} | "
+            f"sample usage IMSIs: {df_usage['IMSI'].head(3).tolist()}"
         )
 
     # Step 1: Telenor (ICCID) <-> Zoho Analytics "Zenduit Devices" view.
@@ -863,6 +855,8 @@ async def main():
         overconsumption_count=overconsumption_count,
         unmapped_count=unmapped_iccid_count,
         excel_buffer=excel_buffer,
+        usage_days_loaded=usage_days_loaded,
+        usage_days_total=usage_days_total,
     )
 
 
